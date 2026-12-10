@@ -1,7 +1,9 @@
 package main
 
 import (
+	"archive/tar"
 	"bufio"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,18 +11,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
 var (
-	tunnelMu       sync.RWMutex
-	tunnelURL      string
-	tunnelActive   bool
-	tunnelProcess  *os.Process
-	tunnelRegexp   = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
-	cloudflaredURL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+	tunnelMu      sync.RWMutex
+	tunnelURL     string
+	tunnelActive  bool
+	tunnelProcess *os.Process
+	tunnelRegexp  = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
 )
 
 // getTunnelURL returns the active public Cloudflare tunnel URL
@@ -37,35 +39,55 @@ func isTunnelActive() bool {
 	return tunnelActive && tunnelURL != ""
 }
 
-// ensureCloudflaredBinary finds or downloads cloudflared.exe
+func getCloudflaredDownloadInfo() (downloadURL string, binName string, isTgz bool) {
+	if runtime.GOOS == "darwin" {
+		arch := "amd64"
+		if runtime.GOARCH == "arm64" {
+			arch = "arm64"
+		}
+		return fmt.Sprintf("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-%s.tgz", arch), "cloudflared", true
+	}
+	return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe", "cloudflared.exe", false
+}
+
+func getCloudflaredTargetDir() string {
+	if runtime.GOOS == "darwin" {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, "Library", "Application Support", "AutoTyper", "bin")
+	}
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData == "" {
+		localAppData = os.Getenv("APPDATA")
+	}
+	return filepath.Join(localAppData, "AutoTyper", "bin")
+}
+
+// ensureCloudflaredBinary finds or downloads cloudflared
 func ensureCloudflaredBinary() (string, error) {
 	// 1. Check if cloudflared is in system PATH
 	if p, err := exec.LookPath("cloudflared"); err == nil {
 		return p, nil
 	}
 
-	// Target location: %LOCALAPPDATA%\AutoTyper\bin\cloudflared.exe
-	localAppData := os.Getenv("LOCALAPPDATA")
-	if localAppData == "" {
-		localAppData = os.Getenv("APPDATA")
-	}
-	targetDir := filepath.Join(localAppData, "AutoTyper", "bin")
-	targetPath := filepath.Join(targetDir, "cloudflared.exe")
+	downloadURL, binName, isTgz := getCloudflaredDownloadInfo()
+	targetDir := getCloudflaredTargetDir()
+	targetPath := filepath.Join(targetDir, binName)
 
 	if fi, err := os.Stat(targetPath); err == nil && fi.Size() > 10000000 {
 		return targetPath, nil
 	}
 
-	// 2. Check if user's ScreenCapturer already has cloudflared downloaded
-	appData := os.Getenv("APPDATA")
-	if appData != "" {
-		screenCapPath := filepath.Join(appData, "ScreenCapturer", "bin", "cloudflared.exe")
-		if fi, err := os.Stat(screenCapPath); err == nil && fi.Size() > 10000000 {
-			_ = os.MkdirAll(targetDir, 0755)
-			if copyFile(screenCapPath, targetPath) == nil {
-				return targetPath, nil
+	// 2. On Windows, check if ScreenCapturer already has cloudflared downloaded
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			screenCapPath := filepath.Join(appData, "ScreenCapturer", "bin", "cloudflared.exe")
+			if fi, err := os.Stat(screenCapPath); err == nil && fi.Size() > 10000000 {
+				_ = os.MkdirAll(targetDir, 0755)
+				if copyFile(screenCapPath, targetPath) == nil {
+					return targetPath, nil
+				}
+				return screenCapPath, nil
 			}
-			return screenCapPath, nil
 		}
 	}
 
@@ -74,7 +96,7 @@ func ensureCloudflaredBinary() (string, error) {
 	logMsg("🌐", "Downloading cloudflared for cellular / remote pairing (~30MB, one-time)...", ColorCyan)
 
 	client := &http.Client{Timeout: 3 * time.Minute}
-	resp, err := client.Get(cloudflaredURL)
+	resp, err := client.Get(downloadURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to download cloudflared: %w", err)
 	}
@@ -85,25 +107,64 @@ func ensureCloudflaredBinary() (string, error) {
 	}
 
 	tmpPath := targetPath + ".tmp"
-	out, err := os.Create(tmpPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to create temp file: %w", err)
-	}
-
-	_, err = io.Copy(out, resp.Body)
-	out.Close()
-	if err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("failed writing cloudflared binary: %w", err)
+	if isTgz {
+		if err := extractCloudflaredTgz(resp.Body, tmpPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+	} else {
+		out, err := os.Create(tmpPath)
+		if err != nil {
+			return "", fmt.Errorf("failed to create temp file: %w", err)
+		}
+		_, err = io.Copy(out, resp.Body)
+		out.Close()
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("failed writing cloudflared binary: %w", err)
+		}
 	}
 
 	_ = os.Remove(targetPath)
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return "", fmt.Errorf("failed to finalize cloudflared binary: %w", err)
 	}
+	_ = os.Chmod(targetPath, 0755)
 
 	logMsg("✅", "cloudflared ready!", ColorGreen)
 	return targetPath, nil
+}
+
+func extractCloudflaredTgz(r io.Reader, dstPath string) error {
+	gzr, err := gzip.NewReader(r)
+	if err != nil {
+		return fmt.Errorf("gzip reader error: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("tar reader error: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeReg && (filepath.Base(hdr.Name) == "cloudflared" || strings.HasSuffix(hdr.Name, "/cloudflared")) {
+			out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+			if err != nil {
+				return fmt.Errorf("failed to create cloudflared file: %w", err)
+			}
+			_, copyErr := io.Copy(out, tr)
+			out.Close()
+			if copyErr != nil {
+				return fmt.Errorf("failed extracting cloudflared: %w", copyErr)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("cloudflared binary not found in archive")
 }
 
 func copyFile(src, dst string) error {
@@ -134,11 +195,7 @@ func startCloudflareTunnel(localPort int) {
 	logMsg("🌐", "Starting Cloudflare Quick Tunnel...", ColorCyan)
 
 	localTarget := fmt.Sprintf("http://127.0.0.1:%d", localPort)
-	cmd := exec.Command(binPath, "tunnel", "--url", localTarget, "--no-autoupdate")
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
-	}
+	cmd := silentCmd(binPath, "tunnel", "--url", localTarget, "--no-autoupdate")
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -197,5 +254,9 @@ func stopCloudflareTunnel() {
 		tunnelProcess = nil
 		tunnelActive = false
 	}
-	_ = silentCmd("taskkill", "/F", "/IM", "cloudflared.exe").Run()
+	if runtime.GOOS == "windows" {
+		_ = silentCmd("taskkill", "/F", "/IM", "cloudflared.exe").Run()
+	} else {
+		_ = silentCmd("pkill", "-x", "cloudflared").Run()
+	}
 }

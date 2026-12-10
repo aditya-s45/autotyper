@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 import (
@@ -115,11 +117,6 @@ var (
 	trayInit bool
 )
 
-// openBrowser opens the mobile/web interface in the user's default browser
-func openBrowser(url string) {
-	_ = silentCmd("rundll32", "url.dll,FileProtocolHandler", url).Start()
-}
-
 // showContextMenu displays the right-click tray menu
 func showContextMenu(hwnd uintptr) {
 	var pt POINT
@@ -179,23 +176,6 @@ func showContextMenu(hwnd uintptr) {
 	case ID_TRAY_EXIT:
 		cleanupAndExit()
 	}
-}
-
-func isCurrentlyPunching() bool {
-	punchMutex.Lock()
-	defer punchMutex.Unlock()
-	return punchCancelFunc != nil
-}
-
-func stopPunchingGlobally() {
-	punchMutex.Lock()
-	if punchCancelFunc != nil {
-		punchCancelFunc()
-		punchCancelFunc = nil
-	}
-	punchMutex.Unlock()
-	broadcast(map[string]string{"type": "stopped"})
-	logMsg("⏹", "Typing stopped from system tray", ColorYellow)
 }
 
 func cleanupAndExit() {
