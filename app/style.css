@@ -850,6 +850,41 @@ body {
     to { transform: rotate(360deg); }
 }
 
+/* Pause / Resume Button */
+.pause-btn {
+    padding: 16px 20px;
+    border: 1px solid rgba(255, 209, 102, 0.25);
+    border-radius: var(--radius-lg);
+    background: rgba(255, 209, 102, 0.14);
+    color: #ffd166;
+    font-family: var(--font-sans);
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    transition: all var(--transition-fast);
+}
+
+.pause-btn:hover {
+    background: rgba(255, 209, 102, 0.22);
+}
+
+.pause-btn:active {
+    transform: scale(0.96);
+}
+
+.pause-btn.resuming {
+    background: rgba(0, 206, 201, 0.16);
+    border-color: rgba(0, 206, 201, 0.35);
+    color: #55efc4;
+}
+
+.pause-btn.resuming:hover {
+    background: rgba(0, 206, 201, 0.24);
+}
+
 /* Stop Button */
 .stop-btn {
     padding: 16px 20px;

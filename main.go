@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -160,7 +161,27 @@ var (
 
 	punchCancelFunc func()
 	punchMutex      sync.Mutex
+	isPunchPaused   atomic.Bool
 )
+
+// checkStopOrPause blocks while paused and returns true if typing was stopped
+func checkStopOrPause(stopChan <-chan struct{}) bool {
+	for {
+		select {
+		case <-stopChan:
+			return true
+		default:
+		}
+		if !isPunchPaused.Load() {
+			return false
+		}
+		select {
+		case <-stopChan:
+			return true
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+}
 
 func broadcast(v interface{}) {
 	data, err := json.Marshal(v)
@@ -182,7 +203,17 @@ func broadcast(v interface{}) {
 // ─── Typing Engine ───────────────────────────────────────────
 
 func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, smartIndent, paste, jitter, oops bool) {
-	defer broadcast(map[string]interface{}{"type": "complete"})
+	isPunchPaused.Store(false)
+	completed := false
+	defer func() {
+		isPunchPaused.Store(false)
+		punchMutex.Lock()
+		punchCancelFunc = nil
+		punchMutex.Unlock()
+		if completed {
+			broadcast(map[string]interface{}{"type": "complete"})
+		}
+	}()
 
 	totalChars := len(text)
 	if totalChars == 0 {
@@ -212,6 +243,7 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 			"total":   totalChars,
 		})
 		logMsg("✅", "Paste complete!", ColorGreen)
+		completed = true
 		return
 	}
 
@@ -230,12 +262,10 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 				return
 			}
 
-			select {
-			case <-stopChan:
+			if checkStopOrPause(stopChan) {
 				broadcast(map[string]interface{}{"type": "stopped"})
 				logMsg("■", "Typing stopped by user", ColorYellow)
 				return
-			default:
 			}
 
 			strippedLine := strings.TrimLeft(line, " \t")
@@ -318,12 +348,10 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 					return
 				}
 
-				select {
-				case <-stopChan:
+				if checkStopOrPause(stopChan) {
 					broadcast(map[string]interface{}{"type": "stopped"})
 					logMsg("■", "Typing stopped by user", ColorYellow)
 					return
-				default:
 				}
 
 				if oops && unicode.IsLetter(ch) && rand.Float64() < 0.03 {
@@ -364,6 +392,7 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 			}
 		}
 		logMsg("✅", "Typing complete!", ColorGreen)
+		completed = true
 		return
 	}
 
@@ -375,12 +404,10 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 			return
 		}
 
-		select {
-		case <-stopChan:
+		if checkStopOrPause(stopChan) {
 			broadcast(map[string]interface{}{"type": "stopped"})
 			logMsg("■", "Typing stopped by user", ColorYellow)
 			return
-		default:
 		}
 
 		if preserve && ch == '\n' {
@@ -426,6 +453,7 @@ func executePunch(stopChan chan struct{}, text string, delayMs int, preserve, sm
 		}
 	}
 	logMsg("✅", "Typing complete!", ColorGreen)
+	completed = true
 }
 
 func min(a, b int) int {
@@ -603,6 +631,20 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 
 			go executePunch(stopChan, text, delayMs, preserve, smartIndent, paste, jitter, oops)
 
+		case "pause":
+			if isCurrentlyPunching() {
+				isPunchPaused.Store(true)
+				broadcast(map[string]string{"type": "paused"})
+				logMsg("⏸️", "Typing paused by user", ColorYellow)
+			}
+
+		case "resume":
+			if isCurrentlyPunching() {
+				isPunchPaused.Store(false)
+				broadcast(map[string]string{"type": "resumed"})
+				logMsg("▶️", "Typing resumed by user", ColorGreen)
+			}
+
 		case "stop":
 			stopPunchingGlobally()
 		}
@@ -622,6 +664,7 @@ func isCurrentlyPunching() bool {
 }
 
 func stopPunchingGlobally() {
+	isPunchPaused.Store(false)
 	punchMutex.Lock()
 	if punchCancelFunc != nil {
 		punchCancelFunc()

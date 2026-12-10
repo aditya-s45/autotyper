@@ -74,6 +74,9 @@
         punchBtnContent: $('punch-btn-content'),
         punchBtnLoading: $('punch-btn-loading'),
         updateBtn: $('update-btn'),
+        pauseBtn: $('pause-btn'),
+        pauseBtnIcon: $('pause-btn-icon'),
+        pauseBtnText: $('pause-btn-text'),
         stopBtn: $('stop-btn'),
         historyList: $('history-list'),
         historyEmpty: $('history-empty'),
@@ -95,6 +98,7 @@
     let ws = null;
     let isConnected = false;
     let isPunching = false;
+    let isPaused = false;
     let countdownTimer = null;
     let reconnectTimer = null;
     let toastTimer = null;
@@ -435,6 +439,16 @@
                 showToast('■', 'Typing stopped', 'error');
                 break;
 
+            case 'paused':
+                setPausedUI(true);
+                showToast('⏸', 'Typing paused', 'info');
+                break;
+
+            case 'resumed':
+                setPausedUI(false);
+                showToast('▶', 'Typing resumed', 'success');
+                break;
+
             case 'pong':
                 break;
         }
@@ -543,6 +557,31 @@
         }
     }
 
+    function togglePauseRequest() {
+        if (!isPunching) return;
+        sendMessage({ type: isPaused ? 'resume' : 'pause' });
+    }
+
+    function setPausedUI(paused) {
+        isPaused = paused;
+        if (elements.pauseBtn) {
+            elements.pauseBtn.classList.toggle('resuming', paused);
+        }
+        if (elements.pauseBtnIcon) {
+            elements.pauseBtnIcon.textContent = paused ? '▶' : '⏸';
+        }
+        if (elements.pauseBtnText) {
+            elements.pauseBtnText.textContent = paused ? 'Resume' : 'Pause';
+        }
+        if (elements.progressLabel) {
+            elements.progressLabel.textContent = paused ? 'Paused' : 'Typing...';
+        }
+        const loadingText = elements.punchBtnLoading && elements.punchBtnLoading.querySelector('span:last-child');
+        if (loadingText) {
+            loadingText.textContent = paused ? 'Paused' : 'Typing...';
+        }
+    }
+
     function stopPunchingRequest() {
         sendMessage({ type: 'stop' });
     }
@@ -575,6 +614,8 @@
         elements.punchBtnLoading.classList.remove('hidden');
         elements.punchBtn.disabled = true;
         elements.updateBtn.disabled = true;
+        if (elements.pauseBtn) elements.pauseBtn.classList.remove('hidden');
+        setPausedUI(false);
         elements.stopBtn.classList.remove('hidden');
         elements.textInput.disabled = true;
         elements.textInput.style.opacity = '0.5';
@@ -585,6 +626,8 @@
         elements.progressSection.classList.add('hidden');
         elements.punchBtnContent.classList.remove('hidden');
         elements.punchBtnLoading.classList.add('hidden');
+        if (elements.pauseBtn) elements.pauseBtn.classList.add('hidden');
+        setPausedUI(false);
         elements.stopBtn.classList.add('hidden');
         elements.textInput.disabled = false;
         elements.textInput.style.opacity = '';
@@ -606,6 +649,8 @@
 
         if (percent >= 100) {
             elements.progressLabel.textContent = 'Complete!';
+        } else if (isPaused) {
+            elements.progressLabel.textContent = 'Paused';
         } else {
             elements.progressLabel.textContent = 'Typing...';
         }
@@ -811,6 +856,11 @@
 
         // Punch / Start Typing button
         elements.punchBtn.addEventListener('click', startPunchFlow);
+
+        // Pause / Resume button
+        if (elements.pauseBtn) {
+            elements.pauseBtn.addEventListener('click', togglePauseRequest);
+        }
 
         // Stop button
         elements.stopBtn.addEventListener('click', stopPunchingRequest);
